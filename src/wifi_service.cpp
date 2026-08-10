@@ -7,6 +7,7 @@
 #include "structs.h"
 #include "od_log.h"
 #include "ble_transport.h"
+#include "link_owner.h"
 #include <Arduino.h>
 #include <ESPmDNS.h>
 #include <WiFi.h>
@@ -37,27 +38,18 @@ extern uint16_t wifiServerPort;
 extern WiFiServer wifiServer;
 extern WiFiClient wifiClient;
 extern bool wifiServerConnected;
-extern uint8_t tcpReceiveBuffer[16384];
-extern uint32_t tcpReceiveBufferPos;
+// tcpReceiveBuffer / tcpReceiveBufferPos are declared in wifi_service.h (included
+// above) so the pointer type is checked against its definition in main.h.
 extern uint8_t msd_payload[16];
 
-// This file builds its log lines with Arduino String concatenation, while the rest
-// of the firmware logs printf-style through od_log_*. Rather than reflow 60-odd
-// call sites into format strings, funnel them through one adapter and route by the
-// message's own ERROR:/WARNING: prefix so the intended level survives. The String
-// is built by the caller either way, so this adds no allocation the call sites did
-// not already make -- and the EVENT-CONTEXT RULE below still forbids calling it
-// from a WiFi event callback.
-static void lanLog(const String& message, bool newLine = true) {
-    (void)newLine;
-    if (message.startsWith("ERROR")) {
-        od_log_error("%s", message.c_str());
-    } else if (message.startsWith("WARNING")) {
-        od_log_warn("%s", message.c_str());
-    } else {
-        od_log_info("%s", message.c_str());
-    }
-}
+// Logging here is printf-style through od_log_*, like the rest of the firmware.
+// The String-taking lanLog adapter this replaces existed only to avoid reflowing
+// the call sites; with them reflowed it bought nothing and cost a heap allocation
+// per line (Arduino String has SSO up to 14 chars, and essentially every line here
+// is longer), plus a startsWith() level sniff. Calling the macros directly also
+// makes OD_LOG_LEVEL a real compile-time gate: a gated-out line no longer formats
+// its arguments. The EVENT-CONTEXT RULE below still applies -- these are cheaper
+// now, not free.
 
 // Command origin marker (F4): the shared dispatcher (imageDataWritten) reads this
 // to decide whether to run the app-layer AES-CCM gate. Defined in communication.cpp;
@@ -95,7 +87,27 @@ static mbedtls_ssl_config    tlsConf;
 static mbedtls_ctr_drbg_context tlsDrbg;
 static mbedtls_entropy_context  tlsEntropy;
 
-static uint32_t lastLanActivityMs = 0;  // for the OD_LAN_READ_TIMEOUT_S idle drop
+// lastLanActivityMs is GONE. LAN used to keep its own activity clock, stamped at
+// connect, handshake completion, raw bytes read and frame dispatch, and checked
+// inline in handleWiFiServer(). R4 requires the SAME definition of activity on
+// every transport -- a recognised command from the owner, excluding refresh -- and
+// two clocks implementing one rule is how they drift. The shared clock in
+// link_owner.cpp is now the only one; serviceIdleTimeout() in main.cpp enforces it
+// for both transports, with each keeping its own constant (BLE 120 s local,
+// LAN OD_LAN_READ_TIMEOUT_S 30 s from the wire header).
+// Epoch of the current LAN session's ownership claim, 0 when this session does not
+// own the slot. Kept so the release matches the FULL identity: releasing on
+// transport alone would let a stale LAN teardown free a slot a newer session (or a
+// BLE client) had since taken.
+static uint16_t s_lanEpoch = 0;
+
+// WiFi.BSSIDstr() returns a String by value; format the raw bytes instead. Matches
+// its output, including the empty string when the driver has no BSSID yet.
+static void lanFormatBssid(char* out, size_t outSize, const uint8_t* b) {
+    if (b == nullptr) { if (outSize) out[0] = '\0'; return; }
+    snprintf(out, outSize, "%02X:%02X:%02X:%02X:%02X:%02X",
+             b[0], b[1], b[2], b[3], b[4], b[5]);
+}
 
 static uint16_t lanBasePort(void) {
     return (wifiServerPort != 0) ? wifiServerPort : (uint16_t)OD_LAN_TCP_PORT;
@@ -131,11 +143,21 @@ static int tls_bio_recv(void* ctx, unsigned char* buf, size_t len) {
 // (CONFIG_MBEDTLS_SSL_MAX_CONTENT_LEN=16384, asymmetric length not set), which is the
 // dominant failure mode once WiFi + BLE coex and the static buffers have taken their cut.
 // Append this to any TLS failure so the log says whether it was OOM and by how much.
-static String tlsFailNote(int ret) {
-    const String code = (ret < 0) ? ("-0x" + String((unsigned)(-ret), HEX)) : String(ret);
-    return String(" (ret=") + code +
-           ", internal free=" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) +
-           ", largest block=" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)) + ")";
+// Writes into a caller-supplied buffer rather than returning a String: these are
+// failure paths, so one stack buffer at the call site costs nothing and keeps the
+// allocator out of a path that may be failing *because* of the allocator.
+// OD_TLS_FAIL_NOTE_LEN covers the longest form: two 10-digit sizes plus the text.
+#define OD_TLS_FAIL_NOTE_LEN 80
+static void tlsFailNote(int ret, char* out, size_t outSize) {
+    const unsigned freeB = (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const unsigned maxB  = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (ret < 0) {
+        snprintf(out, outSize, " (ret=-0x%x, internal free=%u, largest block=%u)",
+                 (unsigned)(-ret), freeB, maxB);
+    } else {
+        snprintf(out, outSize, " (ret=%d, internal free=%u, largest block=%u)",
+                 ret, freeB, maxB);
+    }
 }
 
 // -------------------------------------------- TLS record pre-reservation ---
@@ -151,8 +173,10 @@ static String tlsFailNote(int ret) {
 // second has nowhere to go -- short by under 2 KB.
 //
 // Worse, ssl_setup runs on EVERY LAN client connect and ssl_free releases on every
-// disconnect, so TLS cycles 33 KB through the heap per connection while String logging
-// churns small blocks in between: the odds degrade the longer the device stays up.
+// disconnect, so TLS cycles 33 KB through the heap per connection: the odds degrade
+// the longer the device stays up. This file's String-based logging used to churn
+// small blocks in between, widening the window; that is gone as of the printf-style
+// conversion, but the 33 KB cycle itself is what the reservation below removes.
 //
 // Fix: reserve the two slots ONCE at boot -- from setup(), right after full_config_init()
 // and BEFORE BleTransport::begin()/initWiFi() take their ~100 KB -- when the heap is still
@@ -191,9 +215,9 @@ static void* od_tls_calloc(size_t n, size_t size) {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            lanLog("WARNING: TLS alloc " + String((unsigned)total) +
-                        " B not served from the reserved pool (slot " +
-                        String((unsigned)OD_TLS_RECORD_SLOT_SIZE) + " B) -- falling back to heap");
+            od_log_warn("WARNING: TLS alloc %u B not served from the reserved pool "
+                        "(slot %u B) -- falling back to heap",
+                        (unsigned)total, (unsigned)OD_TLS_RECORD_SLOT_SIZE);
         }
     }
     return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -214,7 +238,7 @@ void od_tls_reserve_records(void) {
     if (s_tlsAllocHooked) return;
     // Gate on config: a device without encryption must not hold 34 KB it never uses.
     if (!isEncryptionEnabled()) {
-        lanLog("TLS: encryption disabled, no record buffers reserved");
+        od_log_info("TLS: encryption disabled, no record buffers reserved");
         return;
     }
     int got = 0;
@@ -228,12 +252,41 @@ void od_tls_reserve_records(void) {
     // and od_tls_calloc falls back to the heap for the rest.
     mbedtls_platform_set_calloc_free(od_tls_calloc, od_tls_free);
     s_tlsAllocHooked = true;
-    lanLog("TLS: reserved " + String(got) + "/" + String((int)OD_TLS_RECORD_SLOTS) +
-                " record slots of " + String((unsigned)OD_TLS_RECORD_SLOT_SIZE) + " B" +
-                ", internal free=" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) +
-                ", largest block=" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+    od_log_info("TLS: reserved %d/%d record slots of %u B"
+                ", internal free=%u, largest block=%u",
+                got, (int)OD_TLS_RECORD_SLOTS, (unsigned)OD_TLS_RECORD_SLOT_SIZE,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     if (got < OD_TLS_RECORD_SLOTS) {
-        lanLog("WARNING: TLS record reservation incomplete -- ssl_setup may still fail");
+        od_log_warn("WARNING: TLS record reservation incomplete -- ssl_setup may still fail");
+    }
+}
+
+void odLanReserveRxBuffer(void) {
+    if (tcpReceiveBuffer != nullptr) return;   // idempotent, per od_tls_reserve_records
+    // calloc, not malloc: this was a .bss array and callers may read ahead of the write
+    // cursor on a partial frame. PSRAM first -- it is 16 KB of internal DRAM otherwise,
+    // on a part where mbedTLS alone needs 34 KB contiguous internal.
+    tcpReceiveBuffer = (uint8_t*)heap_caps_calloc(1, OD_LAN_RX_BUFFER_SIZE,
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const bool inPsram = (tcpReceiveBuffer != nullptr);
+    if (!inPsram) {
+        tcpReceiveBuffer = (uint8_t*)heap_caps_calloc(1, OD_LAN_RX_BUFFER_SIZE,
+                                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (tcpReceiveBuffer == nullptr) {
+        od_log_error("ERROR: LAN RX buffer reservation failed -- LAN transport will not start");
+        return;
+    }
+    od_log_info("LAN: reserved RX buffer %u B in %s"
+                ", internal free=%u, largest block=%u",
+                (unsigned)OD_LAN_RX_BUFFER_SIZE, inPsram ? "PSRAM" : "DRAM",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    if (!inPsram) {
+        // The only signal that this board's PSRAM is absent or dead:
+        // CONFIG_SPIRAM_IGNORE_NOTFOUND=1 lets it boot silently. No reclaim here.
+        od_log_warn("WARNING: LAN RX buffer fell back to internal DRAM -- no PSRAM on this board?");
     }
 }
 
@@ -245,7 +298,7 @@ static bool tlsEnsureConfig(void) {
     od_tls_reserve_records();
     if (tlsInited) return true;
     if (!deriveTlsPsk(tlsPsk)) {
-        lanLog("ERROR: TLS PSK derivation failed (no master key)");
+        od_log_error("ERROR: TLS PSK derivation failed (no master key)");
         return false;
     }
     mbedtls_ssl_config_init(&tlsConf);
@@ -255,14 +308,18 @@ static bool tlsEnsureConfig(void) {
     int rc = mbedtls_ctr_drbg_seed(&tlsDrbg, mbedtls_entropy_func, &tlsEntropy,
                                    reinterpret_cast<const unsigned char*>(pers), strlen(pers));
     if (rc != 0) {
-        lanLog("ERROR: TLS RNG seed failed" + tlsFailNote(rc));
+        char note[OD_TLS_FAIL_NOTE_LEN];
+        tlsFailNote(rc, note, sizeof(note));
+        od_log_error("ERROR: TLS RNG seed failed%s", note);
         return false;
     }
     rc = mbedtls_ssl_config_defaults(&tlsConf, MBEDTLS_SSL_IS_SERVER,
                                      MBEDTLS_SSL_TRANSPORT_STREAM,
                                      MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0) {
-        lanLog("ERROR: TLS config defaults failed" + tlsFailNote(rc));
+        char note[OD_TLS_FAIL_NOTE_LEN];
+        tlsFailNote(rc, note, sizeof(note));
+        od_log_error("ERROR: TLS config defaults failed%s", note);
         return false;
     }
     mbedtls_ssl_conf_rng(&tlsConf, mbedtls_ctr_drbg_random, &tlsDrbg);
@@ -271,7 +328,9 @@ static bool tlsEnsureConfig(void) {
                               reinterpret_cast<const unsigned char*>(kTlsPskIdentity),
                               strlen(kTlsPskIdentity));
     if (rc != 0) {
-        lanLog("ERROR: TLS conf_psk failed" + tlsFailNote(rc));
+        char note[OD_TLS_FAIL_NOTE_LEN];
+        tlsFailNote(rc, note, sizeof(note));
+        od_log_error("ERROR: TLS conf_psk failed%s", note);
         return false;
     }
     tlsInited = true;
@@ -294,7 +353,9 @@ static bool tlsBeginSession(void) {
     if (rc != 0) {
         // -0x7F00 == MBEDTLS_ERR_SSL_ALLOC_FAILED: the record buffers did not fit in
         // internal DRAM. Compare "largest block" against ~16.4 KB in the note above.
-        lanLog("ERROR: TLS ssl_setup failed" + tlsFailNote(rc));
+        char note[OD_TLS_FAIL_NOTE_LEN];
+        tlsFailNote(rc, note, sizeof(note));
+        od_log_error("ERROR: TLS ssl_setup failed%s", note);
         mbedtls_ssl_free(&tlsSsl);
         return false;
     }
@@ -327,10 +388,10 @@ void opendisplay_lan_send_frame(const uint8_t* payload, uint16_t len) {
         const uint16_t total = (uint16_t)(len + 2u);
         if (tlsMode) {
             if (mbedtls_ssl_write(&tlsSsl, lanTxFrame, total) < 0) {
-                lanLog("ERROR: TLS LAN response write failed", true);
+                od_log_error("ERROR: TLS LAN response write failed");
             }
         } else if (wifiClient.write(lanTxFrame, total) != total) {
-            lanLog("ERROR: LAN response write incomplete", true);
+            od_log_error("ERROR: LAN response write incomplete");
         }
         return;
     }
@@ -341,12 +402,12 @@ void opendisplay_lan_send_frame(const uint8_t* payload, uint16_t len) {
     if (tlsMode) {
         if (mbedtls_ssl_write(&tlsSsl, hdr, 2) < 0 ||
             mbedtls_ssl_write(&tlsSsl, payload, len) < 0) {
-            lanLog("ERROR: TLS LAN response write failed", true);
+            od_log_error("ERROR: TLS LAN response write failed");
         }
         return;
     }
     if (wifiClient.write(hdr, 2) != 2 || wifiClient.write(payload, len) != len) {
-        lanLog("ERROR: LAN response write incomplete", true);
+        od_log_error("ERROR: LAN response write incomplete");
     }
 }
 
@@ -396,11 +457,11 @@ static String advertisedBleMacLower(void) {
 static void restartLanService(void) {
     String deviceName = "OD" + getChipIdHex();
     if (!MDNS.begin(deviceName.c_str())) {
-        lanLog("ERROR: mDNS responder failed");
+        od_log_error("ERROR: mDNS responder failed");
         return;
     }
     uint16_t port = lanActivePort();
-    lanLog("mDNS: " + deviceName + ".local");
+    od_log_info("mDNS: %s.local", deviceName.c_str());
     MDNS.addService("opendisplay", "tcp", port);
     // F1 -- identity/capability TXT keys (SECTION 9 rule 6, ADDITIVE to `msd`).
     String mac = advertisedBleMacLower();
@@ -420,17 +481,24 @@ static void restartLanService(void) {
     snprintf(idhex, sizeof(idhex), "%02x%02x%02x%02x", did[0], did[1], did[2], did[3]);
     MDNS.addServiceTxt("opendisplay", "tcp", "id", static_cast<const char*>(idhex));  // OPTIONAL
     MDNS.addServiceTxt("opendisplay", "tcp", "pv", OD_PROTOCOL_VERSION_STR); // OPTIONAL
-    lanLog("mDNS: _opendisplay._tcp port " + String(port) +
-                " tls=" + (isEncryptionEnabled() ? "1" : "0") + " mac=" + mac);
+    od_log_info("mDNS: _opendisplay._tcp port %u tls=%s mac=%s",
+                (unsigned)port, isEncryptionEnabled() ? "1" : "0", mac.c_str());
     opendisplay_mdns_update_msd_txt();
 }
 
 static void startLanServer(void) {
+    // No RX buffer, no listener. Refusing here is the whole degrade path: it covers
+    // every caller, and it is better than accepting a socket the parser cannot serve.
+    // BLE and the display path are unaffected.
+    if (tcpReceiveBuffer == nullptr) {
+        od_log_error("ERROR: LAN RX buffer unavailable -- LAN transport disabled");
+        return;
+    }
     tlsMode = isEncryptionEnabled();
     uint16_t port = lanActivePort();
     wifiServer.begin(port);
-    lanLog(String(tlsMode ? "TLS-PSK" : "Plaintext") +
-                " LAN server listening on port " + String(port));
+    od_log_info("%s LAN server listening on port %u",
+                tlsMode ? "TLS-PSK" : "Plaintext", (unsigned)port);
     restartLanService();
 }
 
@@ -518,7 +586,7 @@ static void lanApplyBestApSelection(void) {
 
 static void lanCacheInvalidate(const char* why) {
     if (s_cachedValid) {
-        lanLog(String("WiFi: AP cache cleared (") + why + ") -- next connect will scan");
+        od_log_info("WiFi: AP cache cleared (%s) -- next connect will scan", why);
     }
     s_cachedValid = false;
     s_cachedChannel = 0;
@@ -542,13 +610,13 @@ static void lanBeginConnect(void) {
         snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X",
                  s_cachedBssid[0], s_cachedBssid[1], s_cachedBssid[2],
                  s_cachedBssid[3], s_cachedBssid[4], s_cachedBssid[5]);
-        lanLog("WiFi: connecting to cached AP " + String(b) +
-                    " ch " + String((int)s_cachedChannel) + " (no scan)");
+        od_log_info("WiFi: connecting to cached AP %s ch %d (no scan)",
+                    b, (int)s_cachedChannel);
         WiFi.begin(wifiSsid, wifiPassword, (int32_t)s_cachedChannel, s_cachedBssid);
         return;
     }
     usingCachedAp = false;
-    lanLog("WiFi: scanning all channels for the strongest AP");
+    od_log_info("WiFi: scanning all channels for the strongest AP");
     lanApplyBestApSelection();
     WiFi.begin(wifiSsid, wifiPassword);
 }
@@ -569,12 +637,12 @@ static void ensureRoamEventRegistered(void) {
                                               &onWifiRssiLow, NULL);
     if (rc == ESP_OK) {
         roamEventRegistered = true;
-        lanLog("WiFi: roaming armed (RSSI-low handler registered)");
+        od_log_info("WiFi: roaming armed (RSSI-low handler registered)");
         return;
     }
     // Always report the code -- "could not register" with no reason is undiagnosable.
-    lanLog(String("WiFi: RSSI-low handler register failed (") + esp_err_to_name(rc) +
-                "); will retry on next association");
+    od_log_info("WiFi: RSSI-low handler register failed (%s); will retry on next association",
+                esp_err_to_name(rc));
 }
 
 // One-shot: re-arm after every event and after every association.
@@ -582,17 +650,19 @@ static void lanArmRssiThreshold(void) {
     ensureRoamEventRegistered();   // no point arming a threshold nothing listens for
     esp_err_t rc = esp_wifi_set_rssi_threshold(OD_LAN_ROAM_RSSI_THRESHOLD);
     if (rc != ESP_OK) {
-        lanLog("WiFi: RSSI threshold arm failed (" + String((int)rc) + ")");
+        od_log_info("WiFi: RSSI threshold arm failed (%d)", (int)rc);
     }
 }
 
 // EVENT-CONTEXT RULE (learned the hard way -- this handler previously panicked the
 // device): callbacks here run on tiny stacks -- the raw esp_event handler on the system
 // event task, and the Arduino callbacks on "arduino_events" with a 4096-byte stack
-// (ARDUINO_NETWORK_EVENT_TASK_STACK_SIZE). Arduino String concatenation plus
-// lanLog(String) BY VALUE, plus esp_wifi_*/esp_event_* calls, is far too much for
-// that budget. So handlers ONLY set flags; every String, log, and esp_* call happens in
-// serviceWifiEventFollowUp() on the loop task. Keep it that way.
+// (ARDUINO_NETWORK_EVENT_TASK_STACK_SIZE). Logging plus esp_wifi_*/esp_event_* calls
+// is far too much for that budget. So handlers ONLY set flags; every log and esp_*
+// call happens in serviceWifiEventFollowUp() on the loop task. Keep it that way.
+// Note this rule predates the printf-style logging: the old String concatenation made
+// it worse (a heap allocation per line), but od_log_* still formats into a 256-byte
+// stack buffer, which alone is 6% of this task's stack. The rule stands.
 static void onWifiRssiLow(void* arg, esp_event_base_t base, int32_t id, void* data) {
     (void)arg; (void)base; (void)id;
     const wifi_event_bss_rssi_low_t* e = (const wifi_event_bss_rssi_low_t*)data;
@@ -601,8 +671,8 @@ static void onWifiRssiLow(void* arg, esp_event_base_t base, int32_t id, void* da
     rssiLowNoticePending = true;
 }
 
-// Flags only -- see the EVENT-CONTEXT RULE above. No String, no lanLog, no esp_*
-// calls: this runs on the 4096-byte "arduino_events" task.
+// Flags only -- see the EVENT-CONTEXT RULE above. No logging and no esp_* calls:
+// this runs on the 4096-byte "arduino_events" task.
 static void onWiFiDiagEvent(arduino_event_id_t event, arduino_event_info_t info) {
     switch (event) {
         case ARDUINO_EVENT_WIFI_STA_CONNECTED:
@@ -649,11 +719,11 @@ static void registerWiFiDiagEvents(void) {
 static void serviceWifiEventFollowUp(void) {
     if (assocNoticePending) {
         assocNoticePending = false;
-        lanLog("WiFi event: associated (channel " + String((int)s_lastAssocChannel) + ")");
+        od_log_info("WiFi event: associated (channel %d)", (int)s_lastAssocChannel);
     }
     if (disconnectNoticePending) {
         disconnectNoticePending = false;
-        lanLog("WiFi event: disconnected, reason " + String((int)s_lastDisconnectReason));
+        od_log_info("WiFi event: disconnected, reason %d", (int)s_lastDisconnectReason);
     }
     if (cacheFailPending) {
         cacheFailPending = false;
@@ -661,15 +731,18 @@ static void serviceWifiEventFollowUp(void) {
     }
     if (rssiLowNoticePending) {
         rssiLowNoticePending = false;
-        lanLog("WiFi: RSSI " + String((int)s_lastRssiLowDbm) + " dBm below " +
-                    String(OD_LAN_ROAM_RSSI_THRESHOLD) + " dBm -- roam queued (deferred to idle)");
+        od_log_info("WiFi: RSSI %d dBm below %d dBm -- roam queued (deferred to idle)",
+                    (int)s_lastRssiLowDbm, (int)OD_LAN_ROAM_RSSI_THRESHOLD);
         lanArmRssiThreshold();   // one-shot: re-arm so a deferred roam still re-triggers
     }
     if (gotIpPending) {
         gotIpPending = false;
-        lanLog("WiFi event: got IP " + IPAddress((uint32_t)s_lastGotIp).toString() +
-                    ", RSSI " + String(WiFi.RSSI()) + " dBm, ch " + String(WiFi.channel()) +
-                    ", BSSID " + WiFi.BSSIDstr());
+        const IPAddress gotIp((uint32_t)s_lastGotIp);
+        char bssid[18];
+        lanFormatBssid(bssid, sizeof(bssid), WiFi.BSSID());
+        od_log_info("WiFi event: got IP %u.%u.%u.%u, RSSI %d dBm, ch %d, BSSID %s",
+                    gotIp[0], gotIp[1], gotIp[2], gotIp[3],
+                    (int)WiFi.RSSI(), (int)WiFi.channel(), bssid);
         lanCacheStoreCurrentAp();   // remember this AP for the next deep-sleep wake
         lanArmRssiThreshold();      // also (re)registers the RSSI-low handler
     }
@@ -682,7 +755,7 @@ void serviceLanRoam(void) {
     // so the driver's bssid_set is cleared and a full scan picks a live AP.
     if (rescanReconnectPending && !wifiConnected) {
         rescanReconnectPending = false;
-        lanLog("WiFi: cached AP unreachable -- falling back to a full scan");
+        od_log_info("WiFi: cached AP unreachable -- falling back to a full scan");
         WiFi.disconnect(false);
         lanBeginConnect();   // cache was invalidated on the disconnect -> scan path
         return;
@@ -697,7 +770,7 @@ void serviceLanRoam(void) {
     if (transferActive()) return;
 
     roamPending = false;
-    lanLog("WiFi: roaming -- re-associating to the strongest AP for this SSID");
+    od_log_info("WiFi: roaming -- re-associating to the strongest AP for this SSID");
     // MUST drop the cache first: the whole point of a roam is to leave this AP, and
     // lanBeginConnect() would otherwise pin us straight back to the one we are escaping.
     lanCacheInvalidate("roaming to a stronger AP");
@@ -711,35 +784,35 @@ void serviceLanRoam(void) {
 }
 
 void initWiFi(bool waitForConnection) {
-    lanLog("=== Initializing WiFi ===");
+    od_log_info("=== Initializing WiFi ===");
 
     // WiFi is NOT gated on power_mode: if COMM_MODE_WIFI is enabled the radio comes
     // up on battery too. Radio cost on battery is managed by the driver's default
     // power-save mode and by deep sleep, not by refusing to associate.
     if (!(globalConfig.system_config.communication_modes & COMM_MODE_WIFI)) {
-        lanLog("WiFi not enabled in communication_modes, skipping");
+        od_log_info("WiFi not enabled in communication_modes, skipping");
         wifiInitialized = false;
         return;
     }
     if (!wifiConfigured) {
-        lanLog("WiFi: system_config has WiFi mode on, but wifi_config TLV (0x26) is not in saved "
+        od_log_info("WiFi: system_config has WiFi mode on, but wifi_config TLV (0x26) is not in saved "
                     "configuration (or failed to parse). Enable Wi-Fi in config, set SSID, and write full "
                     "config to the device.");
         wifiInitialized = false;
         return;
     }
     if (wifiSsid[0] == '\0' || strlen(wifiSsid) == 0) {
-        lanLog("WiFi: wifi_config packet present but SSID field is empty.");
+        od_log_info("WiFi: wifi_config packet present but SSID field is empty.");
         wifiInitialized = false;
         return;
     }
     // Do not log the SSID or password (credentials); log only presence/length.
-    lanLog("WiFi: connecting to configured SSID (len " + String(strlen(wifiSsid)) + ")");
+    od_log_info("WiFi: connecting to configured SSID (len %u)", (unsigned)strlen(wifiSsid));
     registerWiFiDiagEvents();
     WiFi.setAutoReconnect(true);
     wifiSsid[32] = '\0';
     wifiPassword[32] = '\0';
-    lanLog("Encryption type: 0x" + String(wifiEncryptionType, HEX));
+    od_log_info("Encryption type: 0x%x", (unsigned)wifiEncryptionType);
     wifiConnected = false;
     wifiInitialized = true;
     // Cached BSSID when RTC memory still holds one (the deep-sleep-wake fast path:
@@ -749,10 +822,10 @@ void initWiFi(bool waitForConnection) {
     // pre-begin() call this replaces failed with ESP_ERR_WIFI_NOT_START.
     WiFi.setTxPower(WIFI_POWER_15dBm);
     if (!waitForConnection) {
-        lanLog("WiFi: STA started (non-blocking; LAN starts when associated)");
+        od_log_info("WiFi: STA started (non-blocking; LAN starts when associated)");
         return;
     }
-    lanLog("Waiting for WiFi connection...");
+    od_log_info("Waiting for WiFi connection...");
     const int maxRetries = 3;
     const unsigned long timeoutPerRetry = 10000;
     bool connected = false;
@@ -762,9 +835,9 @@ void initWiFi(bool waitForConnection) {
         while (WiFi.status() != WL_CONNECTED && (millis() - startAttempt < timeoutPerRetry)) {
             delay(500);
             wl_status_t status = WiFi.status();
-            lanLog("WiFi status: " + String(status));
+            od_log_info("WiFi status: %d", (int)status);
             if (status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL) {
-                lanLog("Connection failed immediately (Status: " + String(status) + ")");
+                od_log_info("Connection failed immediately (Status: %d)", (int)status);
                 abortCurrentRetry = true;
                 break;
             }
@@ -774,7 +847,7 @@ void initWiFi(bool waitForConnection) {
             break;
         }
         if (!abortCurrentRetry) {
-            lanLog("WiFi attempt " + String(retry + 1) + " timed out");
+            od_log_info("WiFi attempt %d timed out", retry + 1);
         }
         if (retry < maxRetries - 1) {
             delay(2000);
@@ -782,24 +855,61 @@ void initWiFi(bool waitForConnection) {
     }
     if (WiFi.status() == WL_CONNECTED) {
         wifiConnected = true;
-        lanLog("=== WiFi connected ===");
-        lanLog("IP: " + WiFi.localIP().toString());
+        od_log_info("=== WiFi connected ===");
+        {
+            const IPAddress ip = WiFi.localIP();
+            od_log_info("IP: %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        }
         startLanServer();
     } else {
         wifiConnected = false;
-        lanLog("=== WiFi connection failed ===");
+        od_log_info("=== WiFi connection failed ===");
     }
+}
+
+void wifiLanDropOwnedSocket(void) {
+    // The LAN arm of abortToKnownState()'s step 10. It exists as its own seam
+    // because tlsCloseSession() is file-static, so session_guard.cpp cannot reach
+    // the pieces directly.
+    //
+    // Deliberately the LAN-LOCAL subset of disconnectWiFiServer() below: it closes
+    // the socket and clears this file's session bookkeeping, but does NOT call
+    // clearEncryptionSession() or requestTransferSessionCleanup(), which are the
+    // abort's own steps 8 and 3-5. Calling them here would nest the two teardowns.
+    tlsCloseSession();
+    if (wifiClient.connected()) {
+        od_log_info("Closing LAN client (session abort)");
+        wifiClient.stop();
+    }
+    wifiServerConnected = false;
+    tcpReceiveBufferPos = 0;
+    // Deliberately NO linkRelease() here: this is the abort's drop step, and the
+    // abort releases the token itself as its final step (strictly after the drop).
+    // Releasing here would free the slot before the drop had completed.
+    s_lanEpoch = 0;
 }
 
 void disconnectWiFiServer() {
     tlsCloseSession();
     if (wifiClient.connected()) {
-        lanLog("Closing LAN client");
+        od_log_info("Closing LAN client");
         clearEncryptionSession();
         wifiClient.stop();
     }
     wifiServerConnected = false;
     tcpReceiveBufferPos = 0;
+    // The token is deliberately NOT released here, for the same reason the BLE
+    // disconnect callbacks do not release: the socket is closed but this session's
+    // transfer state is still live, and its teardown is DEFERRED to the loop below
+    // (requestTransferSessionCleanup). Releasing now would let a BLE connect claim
+    // the slot before that teardown runs -- and serviceBleDisconnectCleanup would
+    // then see the new BLE owner live, skip the abort entirely, and leave the new
+    // owner's frames executing against the departed LAN session's transfer state.
+    //
+    // Release stays the abort's final step (R3a), reached via the cleanup flag
+    // raised below. s_lanEpoch is left intact so the identity remains valid until
+    // then; a new accept cannot use it, because accept refuses while the slot is
+    // held.
     // F4: abort any in-flight direct-write / pipe / partial transfer + tear down a
     // mid-transfer panel session, DEFERRED to loop() so cleanup never races an
     // in-progress EPD refresh. Shared with the BLE disconnect path -- main.cpp
@@ -817,9 +927,15 @@ static int s_lastLanReadErr = 0;   // mbedTLS ret for the last OD_LAN_READ_ERROR
 // of bytes appended (>=0), OD_LAN_READ_CLOSED on a graceful peer close, or
 // OD_LAN_READ_ERROR on a fatal channel error (caller drops in both cases).
 static int lanReadIntoBuffer(void) {
-    int space = (int)sizeof(tcpReceiveBuffer) - (int)tcpReceiveBufferPos;
+    // Belt-and-braces: startLanServer() refuses to listen without the buffer, so no
+    // socket should reach here, but never index a null on the read path.
+    if (tcpReceiveBuffer == nullptr) return OD_LAN_READ_ERROR;
+    // OD_LAN_RX_BUFFER_SIZE, not sizeof(): tcpReceiveBuffer is a pointer now, and
+    // sizeof would silently yield 4/8 -- reads would collapse to a few bytes per tick
+    // and read as a network fault rather than a code bug.
+    int space = (int)OD_LAN_RX_BUFFER_SIZE - (int)tcpReceiveBufferPos;
     if (space <= 0) {
-        lanLog("LAN RX buffer full, dropping connection");
+        od_log_info("LAN RX buffer full, dropping connection");
         return -1;
     }
     if (tlsMode) {
@@ -845,6 +961,92 @@ static int lanReadIntoBuffer(void) {
     return (bytesRead > 0) ? bytesRead : 0;
 }
 
+void wifiLanReapClosedSession(void) {
+    // Notice a peer-closed socket EARLY in the pass, so the deferred cleanup that
+    // this raises releases the token before handleWiFiServer()'s accept runs later
+    // in the same pass. See the call site in loop() for why "early" is the whole
+    // point: raising it from inside handleWiFiServer left the accept testing a
+    // corpse's token and refusing an ordinary reconnect.
+    if (wifiServerConnected && !wifiClient.connected()) {
+        od_log_info("LAN: peer closed the socket, reaping the session");
+        disconnectWiFiServer();
+    }
+}
+
+// Decide a freshly accepted socket's fate: admit it as the owner, or refuse it.
+//
+// Split out of handleWiFiServer() so the caller can CONTINUE servicing an existing
+// session in the same pass whatever the outcome. When refusal returned early from
+// handleWiFiServer, a host reconnecting every pass starved the incumbent -- its TLS
+// handshake never advanced and its buffered frames were never dispatched, so the
+// shared activity clock stopped being stamped and the end-of-pass idle timeout
+// eventually dropped it with valid commands still unread. Refusal must be inert
+// (R3), and inbound traffic must be parsed before the idle check (R7d step 3 before
+// step 4); an early return broke both.
+static void admitOrRefuseLanClient(WiFiClient& incoming) {
+    // REFUSE while the slot is held -- never evict. Two reasons, both concrete:
+    //
+    //  - The eviction path this replaces closed the previous socket without
+    //    releasing its ownership epoch, and the replacement then lost its own
+    //    claim, so the departed session's identity became unreachable and the slot
+    //    stayed held until reboot.
+    //  - Eviction is unauthenticated by design: LAN-TLS bypasses app-layer auth, so
+    //    any host on the network could kill an in-flight display push by opening a
+    //    socket, with no credentials.
+    //
+    // The incumbent is untouched: no teardown, no crypto clear, no cleanup flag.
+    // That is R3's "refusal is inert", and it also removes a pre-existing bug in the
+    // eviction it replaces -- that path cleared TLS and crypto but never requested
+    // transfer cleanup, so an evicted client's in-flight transfer stayed live and
+    // the new client's frames (same ORIGIN_LAN, so frameOwnsSession could not tell
+    // them apart) landed in it.
+    const LinkId held = linkOwnerId();
+    if (held.who != OWNER_NONE) {
+        od_log_info("LAN: refusing new client, slot held by %s",
+                    held.who == OWNER_BLE ? "BLE" : "LAN");
+        incoming.stop();
+        return;
+    }
+
+    wifiClient = incoming;
+    // TCP_NODELAY: every LAN write is a complete, self-delimited frame, so there is
+    // never a following write for Nagle to coalesce it with -- it can only hold a
+    // small frame until the peer's delayed ACK fires (40-200 ms). With per-chunk
+    // direct-write ACKs that lands on every frame of a transfer.
+    wifiClient.setNoDelay(true);
+    wifiClient.setTimeout(30000);
+    tcpReceiveBufferPos = 0;
+    wifiServerConnected = true;
+
+    // Claim at TCP ACCEPT, before the TLS handshake (7a row 2): the handshake is
+    // driven incrementally across later passes, so deferring the claim until it
+    // completes would leave the slot free for a BLE connect or a second socket in
+    // the meantime. The accept is this transport's earliest hook, so it is the same
+    // "claim at the earliest hook" rule the BLE connect callback follows -- and the
+    // same CAS, which is what makes cross-transport arbitration the word itself
+    // rather than loop ordering.
+    //
+    // The slot was free a moment ago, so this normally wins. It can still lose to a
+    // BLE connect landing on the host task in between: the callback is the
+    // authoritative arbitration point, not this loop-side test (R7d).
+    s_lanEpoch = linkNextEpoch();
+    if (!linkClaim((LinkId){OWNER_LAN, 0, s_lanEpoch})) {
+        od_log_info("LAN: refusing new client, slot claimed concurrently");
+        s_lanEpoch = 0;
+        incoming.stop();
+        wifiClient = WiFiClient();
+        wifiServerConnected = false;
+        return;
+    }
+
+    const IPAddress peer = wifiClient.remoteIP();
+    od_log_info("LAN client connected from %u.%u.%u.%u", peer[0], peer[1], peer[2], peer[3]);
+    if (tlsMode && !tlsBeginSession()) {
+        od_log_info("LAN: TLS session start failed, dropping");
+        disconnectWiFiServer();
+    }
+}
+
 void handleWiFiServer() {
     // Execute a queued roam (RSSI dropped below OD_LAN_ROAM_RSSI_THRESHOLD) before any
     // other work; it self-gates on idle, so this is a no-op mid-transfer.
@@ -852,51 +1054,44 @@ void handleWiFiServer() {
 
     if (wifiInitialized && WiFi.status() == WL_CONNECTED && !wifiConnected) {
         wifiConnected = true;
-        lanLog("=== WiFi connected ===");
-        lanLog("IP: " + WiFi.localIP().toString() +
-                    ", RSSI " + String(WiFi.RSSI()) + " dBm, ch " + String(WiFi.channel()) +
-                    ", BSSID " + WiFi.BSSIDstr());
+        od_log_info("=== WiFi connected ===");
+        {
+            const IPAddress ip = WiFi.localIP();
+            char bssid[18];
+            lanFormatBssid(bssid, sizeof(bssid), WiFi.BSSID());
+            od_log_info("IP: %u.%u.%u.%u, RSSI %d dBm, ch %d, BSSID %s",
+                        ip[0], ip[1], ip[2], ip[3],
+                        (int)WiFi.RSSI(), (int)WiFi.channel(), bssid);
+        }
         startLanServer();
     }
     if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
         if (wifiServerConnected || wifiClient.connected()) {
-            lanLog("WiFi lost, closing LAN session");
+            od_log_info("WiFi lost, closing LAN session");
             disconnectWiFiServer();
         }
         return;
     }
 
+    // Accept-side refusal must NOT return from this function. Everything below --
+    // driving the incumbent's TLS handshake, reading its socket, dispatching its
+    // frames -- is what stamps the shared activity clock, and the idle timeout is
+    // evaluated at the end of this same pass. An early return on refusal therefore
+    // lets a contender starve the incumbent: a host that reconnects every pass
+    // stops the incumbent being serviced at all, and after OD_LAN_READ_TIMEOUT_S
+    // the idle drop kills it -- with valid commands still sitting unread in its
+    // socket. That is both an R3 violation (refusal must be inert) and an R7d one
+    // (step 3 must precede step 4). So the refusal branch closes the contender and
+    // falls through.
     WiFiClient incoming = wifiServer.accept();
     if (incoming) {
-        if (wifiClient.connected()) {
-            lanLog("LAN: new client, replacing previous");
-            tlsCloseSession();
-            clearEncryptionSession();
-            wifiClient.stop();
-        }
-        wifiClient = incoming;
-        // TCP_NODELAY: every LAN write is a complete, self-delimited frame, so there
-        // is never a following write for Nagle to coalesce it with -- it can only
-        // hold a small frame until the peer's delayed ACK fires (40-200 ms). With
-        // per-chunk direct-write ACKs that lands on every frame of a transfer.
-        wifiClient.setNoDelay(true);
-        wifiClient.setTimeout(30000);
-        tcpReceiveBufferPos = 0;
-        wifiServerConnected = true;
-        lastLanActivityMs = millis();
-        lanLog("LAN client connected from " + wifiClient.remoteIP().toString());
-        if (tlsMode) {
-            if (!tlsBeginSession()) {
-                lanLog("LAN: TLS session start failed, dropping");
-                disconnectWiFiServer();
-                return;
-            }
-        }
+        admitOrRefuseLanClient(incoming);
+        // Deliberately no return here on either outcome -- see the note above.
     }
 
     if (!wifiServerConnected || !wifiClient.connected()) {
         if (wifiServerConnected) {
-            lanLog("LAN client disconnected");
+            od_log_info("LAN client disconnected");
             disconnectWiFiServer();
         }
         return;
@@ -907,14 +1102,21 @@ void handleWiFiServer() {
         int hs = mbedtls_ssl_handshake(&tlsSsl);
         if (hs == 0) {
             tlsHandshakeDone = true;
-            lastLanActivityMs = millis();
-            lanLog("LAN: TLS handshake complete");
+            // The idle baseline starts HERE, not at TCP accept: handshake traffic
+            // is not a command (R4/7a). A handshake that never completes therefore
+            // leaves the clock at its accept-time stamp and the ordinary 30 s drop
+            // reclaims the socket -- which is why no separate handshake deadline is
+            // needed.
+            linkStampOwnerCommand();
+            od_log_info("LAN: TLS handshake complete");
         } else if (hs == MBEDTLS_ERR_SSL_WANT_READ || hs == MBEDTLS_ERR_SSL_WANT_WRITE) {
             // still handshaking; but honor the idle timeout below
         } else {
             // The handshake struct is another internal-DRAM allocation, so annotate the
             // heap here too -- an OOM mid-handshake looks like a protocol error otherwise.
-            lanLog("LAN: TLS handshake failed" + tlsFailNote(hs) + ", dropping");
+            char note[OD_TLS_FAIL_NOTE_LEN];
+            tlsFailNote(hs, note, sizeof(note));
+            od_log_info("LAN: TLS handshake failed%s, dropping", note);
             disconnectWiFiServer();
             return;
         }
@@ -932,34 +1134,40 @@ void handleWiFiServer() {
         got = lanReadIntoBuffer();
         if (got == OD_LAN_READ_CLOSED) {
             // Normal end of a push: the client finished and sent close_notify.
-            lanLog("LAN: client closed the connection");
+            od_log_info("LAN: client closed the connection");
             disconnectWiFiServer();
             return;
         }
         if (got < 0) {
             // Real fault -- name the mbedTLS code, otherwise this is undiagnosable.
-            lanLog("LAN: channel read error" + tlsFailNote(s_lastLanReadErr) + ", dropping");
+            char note[OD_TLS_FAIL_NOTE_LEN];
+            tlsFailNote(s_lastLanReadErr, note, sizeof(note));
+            od_log_info("LAN: channel read error%s, dropping", note);
             disconnectWiFiServer();
             return;
         }
         if (got > 0) {
-            lastLanActivityMs = millis();
+            // NOT an activity stamp. R4 defines activity as a RECOGNISED COMMAND
+            // from the owner, and this site fires on any bytes read -- before
+            // framing, opcode recognition, ownership or authentication -- so a
+            // plain-mode flooder could hold the slot indefinitely with garbage and
+            // defeat both the 30 s read timeout and anything built on this clock.
+            // That is the same defect the BLE clock had in its intake-stamping
+            // draft, and it is fixed the same way: the stamp moved to the dispatch
+            // site below, which is reached only by a framed, recognised command.
             drainedBytes += (uint32_t)got;
         } else if (drainedBytes == 0) {
-            // No traffic at all this tick: drop only after OD_LAN_READ_TIMEOUT_S
-            // of silence (persistent client is otherwise kept). Any valid frame
-            // below resets the timer.
-            if ((millis() - lastLanActivityMs) > (uint32_t)OD_LAN_READ_TIMEOUT_S * 1000UL) {
-                lanLog("LAN: idle timeout, dropping client");
-                disconnectWiFiServer();
-            }
+            // Nothing to read this tick. The idle DROP is not decided here any
+            // more: serviceIdleTimeout() owns it for both transports, and it must
+            // run after inbound traffic has been parsed (7d step 4) or a LAN client
+            // is dropped with its command already sitting in the buffer.
             return;
         }
 
         while (tcpReceiveBufferPos >= 2) {
             uint16_t flen = (uint16_t)(tcpReceiveBuffer[0] | (tcpReceiveBuffer[1] << 8));
             if (flen == 0 || flen > OD_LAN_MAX_PAYLOAD) {
-                lanLog("LAN: invalid frame length, closing");
+                od_log_info("LAN: invalid frame length, closing");
                 disconnectWiFiServer();
                 return;
             }
@@ -969,8 +1177,21 @@ void handleWiFiServer() {
             // F4: tag the frame's origin so the dispatcher bypasses app-layer CCM on
             // TLS (already-secure) and routes the response back over LAN only.
             g_commandOrigin = tlsMode ? ORIGIN_LAN_TLS : ORIGIN_LAN_PLAIN;
-            lastLanActivityMs = millis();
+            // Instance identity for the R4 activity test. LAN frames never traverse
+            // the BLE ring, so there is no queued tag to carry: the socket is parsed
+            // and dispatched within this pass, and its buffer dies with the session.
+            // Publishing the live owner word directly is therefore exact -- if LAN
+            // does not own the slot, the word will not match and the frame stamps
+            // nothing.
+            {
+                const LinkId lanOwner = linkOwnerId();
+                g_commandInstance = (lanOwner.who == OWNER_LAN) ? linkIdWord(lanOwner) : 0;
+            }
+            // No stamp here: imageDataWritten() stamps the shared clock itself,
+            // and only for a RECOGNISED command from the owner -- which is the
+            // whole of R4's definition and what this site could not enforce.
             imageDataWritten(NULL, NULL, tcpReceiveBuffer + 2, flen);
+            g_commandInstance = 0;
             g_commandOrigin = ORIGIN_BLE;   // restore default for any subsequent BLE drain
             uint32_t consumed = 2u + (uint32_t)flen;
             uint32_t rem = tcpReceiveBufferPos - consumed;
@@ -984,7 +1205,7 @@ void handleWiFiServer() {
         if (!wifiServerConnected || !wifiClient.connected()) {
             return;
         }
-    } while (got > 0 && drainedBytes < sizeof(tcpReceiveBuffer));
+    } while (got > 0 && drainedBytes < OD_LAN_RX_BUFFER_SIZE);
 }
 
 void restartWiFiLanAfterReconnect() {
@@ -1013,7 +1234,7 @@ void opendisplay_lan_teardown(void) {
         tlsInited = false;
     }
     WiFi.disconnect(true);
-    lanLog("LAN/WiFi torn down before restart", true);
+    od_log_info("LAN/WiFi torn down before restart");
 }
 
 #endif  // OPENDISPLAY_HAS_WIFI

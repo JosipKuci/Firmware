@@ -12,7 +12,11 @@
 #include "communication.h"
 #include "encryption.h"
 #include "boot_screen.h"
+#include "split_panel.h"
+#include "link_owner.h"
+#include "session_guard.h"
 #include "touch_input.h"
+#include "watchdog.h"
 #include "uzlib.h"
 #if defined(TARGET_ESP32) && defined(OPENDISPLAY_FASTEPD)
 #include "display_fastepd.h"
@@ -30,8 +34,9 @@
 // region (0x76), and PIPE_WRITE (0x80-0x82). PIPE_WRITE is BLE-only, so BLE transfers
 // decode through tinfl here too. The WiFi keying of OPENDISPLAY_USE_TINFL selects
 // which builds opt in (the LAN wire is what makes software inflate the bottleneck and
-// justifies tinfl's ~11 KB of DRAM tables); it does NOT restrict the engine to LAN
-// traffic. See od_inflate_tinfl.h for the full rationale and RAM cost.
+// justifies tinfl's ~11 KB of DRAM tables, and that flag is now set only on PSRAM
+// envs, so a part without the DRAM budget never opts in); it does NOT restrict the
+// engine to LAN traffic. See od_inflate_tinfl.h for the full rationale and RAM cost.
 #include "od_inflate_tinfl.h"
 #if OPENDISPLAY_USE_TINFL
 #define od_zlib_stream_reset  od_inflate_tinfl_reset
@@ -84,6 +89,24 @@ extern bool directWriteActive;
 extern uint8_t decompressionChunk[OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE];
 volatile bool epdRefreshInProgress = false;
 
+// The ONE place the refresh bracket is closed, on every path.
+//
+// Both bracket sites used to assign epdRefreshInProgress = false inline. Routing
+// them through a helper is what makes the R4 refresh exclusion implementable: a
+// loop-side edge detector cannot see this transition, because loop() does not run
+// for the refresh's whole duration -- both edges happen inside the blocking
+// handler while wall-clock time passes. The activity clock has to be re-stamped AT
+// the transition or a naive millis()-lastStamp accrues the entire refresh and drops
+// an actively engaged client the instant loop() resumes.
+//
+// Re-stamping can only ever DELAY a drop, never cause a spurious one, which is why
+// it is safe to apply unconditionally here. A future third refresh path gets the
+// exclusion by calling this instead of remembering a second statement.
+void endRefresh(void) {
+    epdRefreshInProgress = false;
+    linkStampRefreshEnd();
+}
+
 extern uint32_t displayed_etag;
 
 // 0x76 partial-write error codes come from the canonical opendisplay_protocol.h;
@@ -122,6 +145,8 @@ struct PartialStreamContext {
 
 void pwrmgm(bool onoff);
 String getChipIdHex();
+int bbepSetPanelType(BBEPDISP *pBBEP, int iPanel);
+void bbepSetRotation(BBEPDISP *pBBEP, int iRotation);
 void bbepInitIO(BBEPDISP *pBBEP, uint8_t u8DC, uint8_t u8RST, uint8_t u8BUSY, uint8_t u8CS, uint8_t u8MOSI, uint8_t u8SCK, uint32_t u32Speed);
 void bbepWakeUp(BBEPDISP *pBBEP);
 void bbepSendCMDSequence(BBEPDISP *pBBEP, const uint8_t *pSeq);
@@ -135,13 +160,6 @@ void bbepWriteCmd(BBEPDISP *pBBEP, uint8_t cmd);
 void bbepCMD2(BBEPDISP *pBBEP, uint8_t cmd1, uint8_t cmd2);
 void bbepWaitBusy(BBEPDISP *pBBEP);
 bool bbepIsBusy(BBEPDISP *pBBEP);
-#ifdef BBEP_T133A01
-void bbepSetCS2(BBEPDISP *pBBEP, uint8_t cs);
-void bbepWriteCmdData(BBEPDISP *pBBEP, uint8_t cmd, const uint8_t *pData, int iLen);
-void bbepStartDataStream(BBEPDISP *pBBEP, uint8_t cmd);
-void bbepWriteDataStreamByte(BBEPDISP *pBBEP, uint8_t data);
-void bbepEndDataStream(BBEPDISP *pBBEP);
-#endif
 void flashLed(uint8_t color, uint8_t brightness);
 bool waitforrefresh(int timeout);
 
@@ -178,123 +196,6 @@ static void prepareEpdRailForBoot() {
 #endif
 }
 
-#ifdef BBEP_T133A01
-// CS2 must be set before bbepInitIO() so dual-chip init reaches both controllers.
-static void e1004InitPanel(void) {
-    const DisplayConfig& d = globalConfig.displays[0];
-    bbepSetCS2(&bbep, e1004_cs2_pin());
-    bbepInitIO(&bbep, d.dc_pin, d.reset_pin, d.busy_pin, d.cs_pin, d.data_pin, d.clk_pin, 8000000);
-}
-
-// Half-panel DTM for bwgbry_split: CS held for left half, then right (no FB).
-static bool e1004GeometryOk = false;
-static bool e1004StreamOpen = false;
-static bool e1004OnLeftHalf = true;
-static uint32_t e1004HalfBytesWritten = 0;
-static uint32_t e1004HalfPlaneBytes = 0;
-
-void e1004_end_plane(void);
-
-static uint8_t e1004_panel_byte(uint8_t packed) {
-    auto nibble = [](uint8_t c) -> uint8_t {
-        c &= 0x0f;
-        switch (c) {
-        case 0x00: case 0x01: case 0x02: case 0x03: case 0x05: case 0x06:
-            return c;
-        default:
-            return 0x00;
-        }
-    };
-    return (uint8_t)((nibble(packed >> 4) << 4) | nibble(packed));
-}
-
-static void e1004_ccset_both(void) {
-    uint8_t data = 0x01;
-    digitalWrite(bbep.iCS2Pin, LOW);
-    bbep.iCSPin = bbep.iCS1Pin;
-    bbepWriteCmdData(&bbep, 0xe0, &data, 1);
-    digitalWrite(bbep.iCS2Pin, HIGH);
-    bbep.iCSPin = bbep.iCS1Pin;
-    bbepWaitBusy(&bbep);
-    delay(10);
-}
-
-static uint32_t e1004_half_plane_bytes(void) {
-    return ((uint32_t)bbep.native_width / 4u) * (uint32_t)bbep.native_height;
-}
-
-bool e1004_begin_plane(void) {
-    if (!e1004_panel_used() || !e1004GeometryOk) return false;
-    if (e1004StreamOpen) e1004_end_plane();
-    e1004_ccset_both();
-    e1004HalfPlaneBytes = e1004_half_plane_bytes();
-    e1004HalfBytesWritten = 0;
-    e1004OnLeftHalf = true;
-    bbep.iCSPin = bbep.iCS1Pin;
-    bbepStartDataStream(&bbep, UC8151_DTM1);
-    e1004StreamOpen = true;
-    return true;
-}
-
-bool e1004_advance_to_cs2(void) {
-    if (!e1004StreamOpen || !e1004OnLeftHalf) return false;
-    bbepEndDataStream(&bbep);
-    e1004OnLeftHalf = false;
-    e1004HalfBytesWritten = 0;
-    bbep.iCSPin = bbep.iCS2Pin;
-    bbepStartDataStream(&bbep, UC8151_DTM1);
-    return true;
-}
-
-void e1004_end_plane(void) {
-    if (!e1004StreamOpen) return;
-    bbepEndDataStream(&bbep);
-    bbep.iCSPin = bbep.iCS1Pin;
-    e1004StreamOpen = false;
-    e1004OnLeftHalf = true;
-    e1004HalfBytesWritten = 0;
-}
-
-void e1004_write_stream_bytes(const uint8_t* data, uint16_t len) {
-    if (!e1004StreamOpen || !data || len == 0) return;
-    uint8_t scratch[128];
-    uint16_t off = 0;
-    while (off < len) {
-        uint16_t n = (uint16_t)(len - off);
-        if (n > sizeof(scratch)) n = sizeof(scratch);
-        for (uint16_t i = 0; i < n; i++) scratch[i] = e1004_panel_byte(data[off + i]);
-        SPI.writeBytes(scratch, n);
-        off = (uint16_t)(off + n);
-    }
-    e1004HalfBytesWritten += len;
-}
-
-static void e1004_sink_bytes(uint8_t* data, uint32_t len) {
-    while (len > 0 && e1004StreamOpen) {
-        if (e1004HalfPlaneBytes == 0) return;
-        uint32_t space = e1004HalfPlaneBytes - e1004HalfBytesWritten;
-        if (space == 0) {
-            if (e1004OnLeftHalf) {
-                if (!e1004_advance_to_cs2()) return;
-                continue;
-            }
-            return;
-        }
-        uint16_t take = (len < space) ? (uint16_t)len : (uint16_t)((space > 0xFFFFu) ? 0xFFFFu : space);
-        e1004_write_stream_bytes(data, take);
-        data += take;
-        len -= take;
-        if (e1004OnLeftHalf && e1004HalfBytesWritten >= e1004HalfPlaneBytes) {
-            if (!e1004_advance_to_cs2()) return;
-        }
-    }
-}
-#else
-bool e1004_begin_plane(void) { return false; }
-bool e1004_advance_to_cs2(void) { return false; }
-void e1004_end_plane(void) {}
-void e1004_write_stream_bytes(const uint8_t* data, uint16_t len) { (void)data; (void)len; }
-#endif
 
 // bb_epaper 71f6e70 replaced EP397/EP426 full-init RAM windows with SET_ORIENTATION
 // (flip180=0 → 0x11=0x02 on 800-wide) while part inits and our partial helpers still
@@ -332,17 +233,38 @@ static void epdAlignCustomPartialRamMode(void) {
     }
 }
 
+// Sets bbep.type/native dims/rotation from globalConfig, and re-attaches the
+// split-panel framebuffer (the memset below clears bbep.ucScreen).
+static void configureBbepPanelGeometry(void) {
+    memset(&bbep, 0, sizeof(BBEPDISP));
+    int panelType = mapEpd(globalConfig.displays[0].panel_ic_type);
+    bbepSetPanelType(&bbep, panelType);
+    int rotation = globalConfig.displays[0].rotation * 90;
+    // Dual-controller panels keep native orientation: the host bakes rotation into
+    // the packed image, and the framebuffer layout bbepWriteImage4bppDual() reads
+    // is native-order.
+    if (splitPanelUsed()) rotation = 0;
+    bbepSetRotation(&bbep, rotation);
+    // After the memset above cleared bbep.ucScreen; re-attaches the framebuffer.
+    splitPanelConfigureGeometry();
+}
+
 static void initBbepPanelSession() {
     const DisplayConfig& d = globalConfig.displays[0];
-#ifdef BBEP_T133A01
-    if (e1004_panel_used()) {
-        e1004InitPanel();
+    if (splitPanelUsed()) {
+        splitPanelInitIo();
         delay(200);
         return;
     }
-#endif
+    odWatchdogBreadcrumb(OD_WDT_PHASE_INIT_SEQ);
+    // WDT-DEBUG: EPD session stage instrumentation, added alongside the hardware
+    // watchdog work -- safe to delete this block if it's no longer needed.
+    od_log_debug("[EPD session][WDT] initBbepPanelSession: INIT_SEQ");
+    odWatchdogFeed();   // bbepInitIO sends pInitFull internally (~240 s worst case)
     bbepInitIO(&bbep, d.dc_pin, d.reset_pin, d.busy_pin, d.cs_pin, d.data_pin, d.clk_pin, 8000000);
+    odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
     bbepWakeUp(&bbep);
+    odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
     bbepSendCMDSequence(&bbep, bbep.pInitFull);
     epdAlignCustomPartialRamMode();
     delay(200);
@@ -419,6 +341,10 @@ static void pwrmgmLockGive(void) {
 // power off without re-taking the non-recursive lock.
 static void epdSessionForceOffLocked(void) {
     if (pwrmgmState == PWR_OFF) return;   // idempotent
+    odWatchdogBreadcrumb(OD_WDT_PHASE_FORCE_OFF);
+    // WDT-DEBUG: EPD session stage instrumentation, added alongside the hardware
+    // watchdog work -- safe to delete this line if it's no longer needed.
+    od_log_debug("[EPD session][WDT] FORCE_OFF: pwrmgmState=%u -> tearing down", (unsigned)pwrmgmState);
     od_log_info("[EPD session] force off");
     if (epdSessionUsesFastepd()) {
 #if defined(TARGET_ESP32) && defined(OPENDISPLAY_FASTEPD)
@@ -428,34 +354,67 @@ static void epdSessionForceOffLocked(void) {
         fastepd_mark_hw_deinitialized();
 #endif
     } else {
+        odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
         bbepSleep(&bbep, 1);
         delay(50);
     }
     pwrmgm(false);   // -> PWR_OFF, clears deadline
     epdPlanesPrepared = false;
+    // Panel work is finished. Without this, a later wedge in BLE/WiFi/command
+    // handling would boot reporting breadcrumb=FORCE_OFF and point the next
+    // investigation at the panel teardown that had actually already completed.
+    // IDLE_OFF (not plain IDLE) so a freeze here is distinguishable at the next
+    // boot from a freeze during PWR_WARM keep-alive (see epdSessionRelease).
+    odWatchdogBreadcrumb(OD_WDT_PHASE_IDLE_OFF);
+    // WDT-DEBUG: EPD session stage instrumentation, added alongside the hardware
+    // watchdog work -- safe to delete this line if it's no longer needed.
+    od_log_debug("[EPD session][WDT] IDLE_OFF: pwrmgmState=%u", (unsigned)pwrmgmState);
 }
 
 // Bring the panel up for a transfer/refresh. Returns true iff it was COLD (rail
 // was off) — callers may need to (re)open the address window regardless.
 static bool epdSessionAcquire(bool partialInit) {
+    // Safe mode: three consecutive watchdog resets say the panel path is what
+    // keeps wedging, so refuse to drive it at all. Skipping initDisplay() at boot
+    // is NOT sufficient on its own -- a client can connect and push an image, and
+    // that reaches here directly.
+    //
+    // Refusing leaves the session in PWR_OFF, so the transfer fails through the
+    // existing refresh-failure path rather than through new error handling. It is
+    // reported late and generically; a clean immediate NACK needs a "device in
+    // safe mode" code, which must originate in ../opendisplay-protocol and is out
+    // of scope for this branch.
+    if (odWatchdogInSafeMode()) {
+        od_log_warn("[EPD session] acquire REFUSED - watchdog safe mode");
+        return false;
+    }
     pwrmgmLockTake();
     bool cold;
     if (pwrmgmState == PWR_OFF) {
+        odWatchdogBreadcrumb(OD_WDT_PHASE_ACQUIRE_COLD);
+        // WDT-DEBUG: EPD session stage instrumentation, added alongside the
+        // hardware watchdog work -- safe to delete this line if it's no longer needed.
+        od_log_debug("[EPD session][WDT] ACQUIRE_COLD: partialInit=%d", (int)partialInit);
         od_log_info("[EPD session] acquire: COLD bring-up");
         pwrmgm(true);   // -> PWR_ACTIVE (guarded; real transition)
         if (!epdSessionUsesFastepd()) {
             const DisplayConfig& d = globalConfig.displays[0];
-#ifdef BBEP_T133A01
-            if (e1004_panel_used()) {
-                e1004InitPanel();
+            configureBbepPanelGeometry();
+            if (splitPanelUsed()) {
+                splitPanelInitIo();
                 epdSessionInitWasPartial = false;
-            } else
-#endif
-            {
+            } else {
+                odWatchdogBreadcrumb(OD_WDT_PHASE_INIT_SEQ);
+                // WDT-DEBUG: EPD session stage instrumentation, added alongside the
+                // hardware watchdog work -- safe to delete this line if it's no longer needed.
+                od_log_debug("[EPD session][WDT] INIT_SEQ (cold): bbepInitIO+bbepWakeUp+CMDSequence");
+                odWatchdogFeed();   // bbepInitIO sends pInitFull internally (~240 s worst case)
                 bbepInitIO(&bbep, d.dc_pin, d.reset_pin, d.busy_pin, d.cs_pin, d.data_pin, d.clk_pin, 8000000);
+                odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
                 bbepWakeUp(&bbep);
                 const uint8_t* initSeq = partialInit ? (bbep.pInitPart ? bbep.pInitPart : bbep.pInitFull)
                                                      : bbep.pInitFull;
+                odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
                 bbepSendCMDSequence(&bbep, initSeq);
                 epdAlignCustomPartialRamMode();
                 epdSessionInitWasPartial = partialInit;
@@ -464,6 +423,11 @@ static bool epdSessionAcquire(bool partialInit) {
         cold = true;
     } else {
         // WARM re-acquire (or, defensively, an already-ACTIVE re-entry).
+        odWatchdogBreadcrumb(OD_WDT_PHASE_ACQUIRE_WARM);
+        // WDT-DEBUG: EPD session stage instrumentation, added alongside the
+        // hardware watchdog work -- safe to delete this line if it's no longer needed.
+        od_log_debug("[EPD session][WDT] ACQUIRE_WARM: pwrmgmState=%u partialInit=%d",
+                     (unsigned)pwrmgmState, (int)partialInit);
         od_log_info(pwrmgmState == PWR_ACTIVE ? "[EPD session] acquire: already ACTIVE (defensive)"
                                               : "[EPD session] acquire: WARM re-acquire");
         pwrmgmState = PWR_ACTIVE;
@@ -471,15 +435,20 @@ static bool epdSessionAcquire(bool partialInit) {
         // Phase 1: full re-init on warm re-acquire (HW reset => registers identical
         // to cold, safest). Phase 2a will skip bbepWakeUp + resend only on change.
         if (!epdSessionUsesFastepd()) {
-#ifdef BBEP_T133A01
-            if (e1004_panel_used()) {
+            if (splitPanelUsed()) {
+                // Nothing to re-send: the controllers keep their state while the
+                // rail is warm, and a re-init would cost a full bring-up.
                 epdSessionInitWasPartial = false;
-            } else
-#endif
-            {
+            } else {
+                odWatchdogBreadcrumb(OD_WDT_PHASE_INIT_SEQ);
+                // WDT-DEBUG: EPD session stage instrumentation, added alongside the
+                // hardware watchdog work -- safe to delete this line if it's no longer needed.
+                od_log_debug("[EPD session][WDT] INIT_SEQ (warm): bbepWakeUp+CMDSequence");
+                odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
                 bbepWakeUp(&bbep);
                 const uint8_t* initSeq = partialInit ? (bbep.pInitPart ? bbep.pInitPart : bbep.pInitFull)
                                                      : bbep.pInitFull;
+                odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
                 bbepSendCMDSequence(&bbep, initSeq);
                 epdAlignCustomPartialRamMode();
                 epdSessionInitWasPartial = partialInit;
@@ -497,16 +466,28 @@ static bool epdSessionAcquire(bool partialInit) {
 static void epdSessionRelease(bool refreshSuccess) {
     pwrmgmLockTake();
     if (pwrmgmState == PWR_OFF) { pwrmgmLockGive(); return; }   // nothing to release
+    odWatchdogBreadcrumb(OD_WDT_PHASE_RELEASE);
+    // WDT-DEBUG: EPD session stage instrumentation, added alongside the hardware
+    // watchdog work -- safe to delete this line if it's no longer needed.
+    od_log_debug("[EPD session][WDT] RELEASE: refreshSuccess=%d", (int)refreshSuccess);
     uint32_t window = epdKeepAliveWindowMs();
     if (window == 0 || !refreshSuccess) {
         od_log_info(refreshSuccess ? "[EPD session] release: keep-alive disabled, powering off"
                                    : "[EPD session] release: refresh failed, powering off");
+        // epdSessionForceOffLocked() stamps OD_WDT_PHASE_IDLE_OFF itself; nothing
+        // to add here or the plain-IDLE stamp below would clobber it.
         epdSessionForceOffLocked();
     } else {
         pwrmgmState = PWR_WARM;
         pwrmgmOffDeadlineMs = millis() + window;
         // Controller stays AWAKE (no bbepSleep; is_awake stays 1); rail/SPI stay up.
         od_log_info("[EPD session] release: panel warm-idle, off in %u ms", (unsigned)window);
+        // See the note in ForceOffLocked -- IDLE_WARM, not plain IDLE, so a freeze
+        // during keep-alive is distinguishable from one during PWR_OFF.
+        odWatchdogBreadcrumb(OD_WDT_PHASE_IDLE_WARM);
+        // WDT-DEBUG: EPD session stage instrumentation, added alongside the
+        // hardware watchdog work -- safe to delete this line if it's no longer needed.
+        od_log_debug("[EPD session][WDT] IDLE_WARM: off in %u ms", (unsigned)window);
     }
     pwrmgmLockGive();
 }
@@ -537,10 +518,21 @@ static bool refreshBootScreenFull() {
         od_log_warn("Boot screen render failed");
         return false;
     }
+    odWatchdogBreadcrumb(OD_WDT_PHASE_BOOT_REFRESH);
+    // WDT-DEBUG: EPD session stage instrumentation, added alongside the hardware
+    // watchdog work -- safe to delete this line if it's no longer needed.
+    od_log_debug("[EPD session][WDT] BOOT_REFRESH: entering bbepRefresh(REFRESH_FULL)");
     od_log_info("EPD refresh: FULL (boot)");
     touchSuspendForEpdRefresh();
+    // Dual-controller panels hold both chip selects open across the frame; release
+    // them before DRF. A false return means the frame was short or faulted, so the
+    // panel must not be refreshed with it.
+    if (splitPanelUsed() && !splitPanelCloseFrame()) return false;
+    odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
     bbepRefresh(&bbep, REFRESH_FULL);
-    return waitforrefresh(60);
+    const bool ok = waitforrefresh(60);
+    splitPanelPowerOff();
+    return ok;
 }
 
 static void cleanup_partial_write_state(void);
@@ -563,6 +555,7 @@ static PartialStreamContext partialCtx = {};
 static void directWriteComputeGeometry(bool compressed);
 static void directWriteActivatePanel(void);
 static void directWriteFinishAndRefresh(uint8_t* data, uint16_t len, uint8_t endOpcode);
+static bool imageWriteFramesMayStillArrive(void);
 
 // serviceBleTx() comes from command_queue.h. The response ring's only drainer is
 // the loop task, which is the same task running these handlers -- so anything
@@ -573,16 +566,136 @@ static void directWriteFinishAndRefresh(uint8_t* data, uint16_t len, uint8_t end
 // early so the quiet-logging predicates below can consult pipeState.active. The
 // reorder array is a file static (not in the struct) so both targets pay it once.
 static PipeWriteState pipeState = {};
-static PipeReorderSlot pipeReorder[PIPE_REORDER_SLOTS];
 
-void checkPartialWriteTimeout(void) {
-    if (partialCtx.active && partialCtx.start_time > 0 &&
-        (millis() - partialCtx.start_time) > 900000UL) {
-        od_log_error("ERROR: Partial write timeout - cleaning up stuck state");
-        cleanup_partial_write_state();
-        // A pipe-partial transfer shares partialCtx: also clear pipeState so a zombie
-        // pipeState.active can't misroute later 0x0081 frames into the dead partialCtx.
-        if (pipeState.partial) resetPipeWriteState();
+// The reorder queue is 33 slots x 252 B = 8,316 B on the S3 envs -- the second
+// largest app-owned .bss item -- and it is dead memory except during a PIPE
+// transfer. Where there is PSRAM to hold it and a WiFi surface creating the
+// internal-DRAM pressure, reserve it there at boot instead. Same gate and same
+// reasoning as OD_CONFIG_BUFFERS_IN_PSRAM (config_parser.h); written against the
+// raw -D flags for the same reason.
+//
+// Unlike the config buffers this needs NO ODR care: PipeReorderSlot itself is
+// unchanged, only this file-static array becomes a pointer, and it is private to
+// this translation unit.
+//
+// Safe to relocate: touched only on the loop task via the BLE command dispatch,
+// never from an ISR, and never handed to DMA -- pipeConsumePayload() copies out of
+// it into the decompressor or the panel sink. Access is at BLE frame rate.
+#if defined(TARGET_ESP32) && defined(OPENDISPLAY_ENABLE_WIFI) && defined(BOARD_HAS_PSRAM)
+#define OD_PIPE_REORDER_IN_PSRAM 1
+#else
+#define OD_PIPE_REORDER_IN_PSRAM 0
+#endif
+
+#if OD_PIPE_REORDER_IN_PSRAM
+static PipeReorderSlot* pipeReorder = nullptr;
+#else
+static PipeReorderSlot pipeReorder[PIPE_REORDER_SLOTS];
+#endif
+
+void odDisplayReserveBuffers(void) {
+#if OD_PIPE_REORDER_IN_PSRAM
+    if (pipeReorder != nullptr) return;   // idempotent
+    // PSRAM only, no internal fallback -- see reserveConfigBuffer() in
+    // config_parser.cpp for why a fallback here would serve a case that cannot
+    // occur on a board this code runs on.
+    pipeReorder = (PipeReorderSlot*)heap_caps_calloc(PIPE_REORDER_SLOTS,
+                                                     sizeof(PipeReorderSlot),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    // No null handling beyond this line, deliberately: a board whose PSRAM
+    // allocation fails at boot, with the heap pristine, is defective hardware --
+    // and one that cannot hold 8 KB cannot hold FastEPD's 2.6 MB framebuffer
+    // either, so the panel is dead regardless. The log line exists to name the
+    // fault at boot rather than to enable a degraded mode.
+    if (pipeReorder == nullptr) {
+        od_log_error("ERROR: PIPE reorder queue PSRAM reservation failed -- defective PSRAM?");
+        return;
+    }
+    od_log_info("PIPE reorder queue: %u slots x %u B reserved in PSRAM, internal free=%u",
+                (unsigned)PIPE_REORDER_SLOTS, (unsigned)sizeof(PipeReorderSlot),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+#endif
+}
+
+// Shared by both watchdogs below. Measured from START, not from the last accepted
+// frame, so it bounds the whole transfer rather than a stall -- see the residual
+// note in docs/PLAN_WORK_GATE_TRANSFER_TERMS_2026-07-29.md before changing that.
+static const uint32_t TRANSFER_WATCHDOG_MS = 900000UL;   // 15 min (upload + refresh window)
+
+void checkTransferTimeouts(void) {
+    // No "&& startTime > 0" sentinel on either watchdog: each START sets the active
+    // flag and its millis() stamp in straight-line setup with no return between, so
+    // the flag already implies a valid stamp. Zero is a legitimate stamp -- treating
+    // it as "unset" would permanently disable the watchdog for a transfer that began
+    // in the ~1 ms window where millis() wraps through zero. Of order one in 10^9
+    // transfers, so this is removing a special case from the invariant rather than
+    // fixing a live risk.
+    // Both branches route through the ONE teardown routine (CONNECTION_POLICY R6's
+    // teardown extended to a non-disconnect trigger). This function is cited in the
+    // freeze-hardening plan as the very reason a shared routine is needed -- it is
+    // where a watchdog once tore down a panel while leaving its pipe session live --
+    // so exempting it would have argued for the routine while leaving the original
+    // drift source untouched.
+    //
+    // Three deliberate behaviour changes come with it: crypto is now cleared (it
+    // used to survive), the link is now dropped, and teardown is no longer selective
+    // (each branch used to clean one transfer half). Dropping follows from clearing:
+    // a retained link whose session is gone draws RESP_AUTH_REQUIRED with no event
+    // to explain it. The client must restart the transfer either way, since the
+    // transfer state is gone regardless.
+    //
+    // dropLink=true dispatches on the OWNER'S transport inside the abort -- this
+    // watchdog is origin-agnostic (both tests below read transfer state, not
+    // origin), so a timed-out LAN transfer must lose its socket, not some unrelated
+    // BLE handle.
+    // Drop the link only when the slot's owner is the transport that OWNS THIS
+    // TRANSFER. Under the claim CAS the two agree in every sequence I can construct
+    // -- a session that does not hold the slot is refused rather than admitted, and
+    // every abort clears transfer state BEFORE releasing -- so this comparison is
+    // defensive rather than load-bearing. It is kept because the cost is one test
+    // and the failure it guards against (dropping an innocent client's link over
+    // another transport's stuck transfer) is invisible from the log.
+    const LinkId owner = linkOwnerId();
+    const bool lanOwnsTransfer = (transferSessionOrigin() != 0);   // != ORIGIN_BLE
+    const bool dropOwnersLink =
+        (lanOwnsTransfer && owner.who == OWNER_LAN) ||
+        (!lanOwnsTransfer && owner.who == OWNER_BLE);
+
+    if (directWriteActive) {
+        uint32_t directWriteDuration = millis() - directWriteStartTime;
+        if (directWriteDuration > TRANSFER_WATCHDOG_MS) {
+            od_log_error("ERROR: Direct write timeout (%u ms) - aborting session", (unsigned)directWriteDuration);
+            abortToKnownState("direct-write transfer watchdog", dropOwnersLink, owner);
+            return;   // the abort cleared every branch below
+        }
+    }
+
+    if (partialCtx.active &&
+        (millis() - partialCtx.start_time) > TRANSFER_WATCHDOG_MS) {
+        od_log_error("ERROR: Partial write timeout - aborting session");
+        abortToKnownState("partial transfer watchdog", dropOwnersLink, owner);
+        return;
+    }
+
+    // Postcondition over both branches above: a live, non-errored pipe session
+    // always has a hardware half. 77c2226 proved that and closed the one path that
+    // broke it; this asserts it at runtime rather than resting on the proof, and
+    // heals it rather than merely reporting it. Placed last deliberately -- run
+    // first it would only inspect entry state, and could leave an inconsistency
+    // either watchdog had just created until the next pass.
+    //
+    // What a recurrence costs: the 0x0081 handler gates on pipeState alone, so
+    // frames are accepted into torn-down state, and with the byte counters zeroed by
+    // cleanup the uncompressed auto-complete reads 0 >= 0 and drives a full refresh
+    // at an unpowered panel.
+    //
+    // Deliberately NOT a workInFlight term. A transfer whose transport is gone
+    // cannot progress, so holding the loop awake for it burns power for work that
+    // will never happen -- on nRF a delay(1) gate is below the tickless threshold
+    // and spins rather than sleeping. Remove the state; do not idle on it.
+    if (pipeState.active && !pipeState.error && !directWriteActive && !partialCtx.active) {
+        od_log_error("ERROR: orphaned pipe session (no hardware half) - resetting");
+        resetPipeWriteState();
     }
 }
 
@@ -696,11 +809,7 @@ int mapEpd(int id){
         case 0x003F: return EP31_240x320;
         case 0x0040: return EP75YR_800x480;
         case 0x0041: return EP_PANEL_UNDEFINED;
-#ifdef BBEP_T133A01
-        case OD_PANEL_IC_EP133A_SPECTRA_1200X1600: return EP133A_SPECTRA_1200x1600; // 0x0042, Seeed reTerminal E1004
-#else
-        case 0x0042: return EP_PANEL_UNDEFINED;
-#endif
+        case OD_PANEL_IC_EP133A_SPECTRA_1200X1600: return EP133_SPECTRA_1200x1600; // 0x0042, Seeed reTerminal E1004
         case 0x0043: return EP154_200x200_4GRAY;
         case 0x0044: return EP42B_400x300_4GRAY;
         case 0x0045: return EP397_800x480;
@@ -733,36 +842,25 @@ bool fastepd_driver_used(void) {
 #endif
 }
 
-bool e1004_panel_used(void) {
-#ifdef BBEP_T133A01
-    if (globalConfig.display_count < 1) return false;
-    return globalConfig.displays[0].panel_ic_type == OD_PANEL_IC_EP133A_SPECTRA_1200X1600;
-#else
-    return false;
-#endif
-}
-
-// cs_pin_2; 0 or 0xFF defaults to GPIO2.
-uint8_t e1004_cs2_pin(void) {
-    uint8_t p = globalConfig.displays[0].cs_pin_2;
-    if (p == 0 || p == 0xFF) return 2;
-    return p;
-}
-
 bool waitforrefresh(int timeout){
 #if defined(TARGET_ESP32) && defined(OPENDISPLAY_FASTEPD)
     if (fastepd_driver_used()) return fastepd_wait_refresh(timeout);
 #endif
-    if (e1004_panel_used() && !bbepIsBusy(&bbep)) {
-        // bbepRefresh already waited; idle here means refresh finished.
-        od_log_info("Refresh completed inside bb_epaper");
-        return true;
-    }
+    odWatchdogBreadcrumb(OD_WDT_PHASE_REFRESH_WAIT);
     // Poll at 10 ms (was 100 ms) so a ~0.5 s refresh returns up to ~90 ms sooner.
     // BUSY asserts within µs of MASTER_ACTIVATE, so the i==0 "never went busy"
     // error check stays valid at a 10 ms first poll. Loop bound scales x10
     // (timeout*100 iterations of 10 ms); dot cadence every 50 iters keeps ~0.5 s/dot.
     for (size_t i = 0; i < (size_t)(timeout * 100); i++){
+        // A refresh legitimately runs for a long time here -- the loop bound is
+        // ~126 s, NOT `timeout` seconds, because each iteration costs delay(10)
+        // plus bbepIsBusy()'s own delay(10)+delay(1). Feeding per iteration is
+        // what keeps that healthy wait from being mistaken for a wedge.
+        //
+        // This does NOT create a blind spot for a stuck BUSY line: that case keeps
+        // iterating, exhausts the bound, returns false, and loop() resumes -- a
+        // failed refresh is an error to report, not a hang to reset through.
+        odWatchdogFeed();
         delay(10);
         if(i % 50 == 0) od_log_raw(".");
         if(!bbepIsBusy(&bbep)){
@@ -1604,24 +1702,7 @@ void initDisplay(){
 #endif
     {
         prepareEpdRailForBoot();
-        memset(&bbep, 0, sizeof(BBEPDISP));
-        int panelType = mapEpd(globalConfig.displays[0].panel_ic_type);
-        bbepSetPanelType(&bbep, panelType);
-        int rotation = globalConfig.displays[0].rotation * 90;
-#ifdef BBEP_T133A01
-        e1004GeometryOk = false;
-        if (e1004_panel_used()) {
-            rotation = 0;  // host bakes rotation into packed image
-            if (globalConfig.displays[0].pixel_width != bbep.native_width ||
-                globalConfig.displays[0].pixel_height != bbep.native_height ||
-                globalConfig.displays[0].color_scheme != OD_COLOR_SCHEME_BWGBRY_SPLIT) {
-                od_log_error("ERROR: E1004 requires a 1200x1600 bwgbry_split (8) display config");
-            } else {
-                e1004GeometryOk = true;
-            }
-        }
-#endif
-        bbepSetRotation(&bbep, rotation);
+        configureBbepPanelGeometry();
         od_log_info("Height: %u", globalConfig.displays[0].pixel_height);
         od_log_info("Width: %u", globalConfig.displays[0].pixel_width);
         initBbepPanelSession();
@@ -1902,11 +1983,11 @@ static void imageWriteLogFinish(uint32_t written, uint32_t total) {
 }
 
 bool imageWriteLogQuietCmd(void) {
-    return transferActive() && imgLogChunks >= 1;
+    return imageWriteFramesMayStillArrive() && imgLogChunks >= 1;
 }
 
 bool imageWriteLogQuietAck(void) {
-    return transferActive() && imgLogChunks >= 2;
+    return imageWriteFramesMayStillArrive() && imgLogChunks >= 2;
 }
 
 // True when this raw frame is a mid-stream image-write data chunk (command
@@ -1953,6 +2034,9 @@ static inline bool directWriteIsGray4(void) {
 // is the running total across both planes, so the compressed and uncompressed paths
 // share this one plane-split implementation.
 static void streamGray4Bytes(const uint8_t* buf, uint32_t len) {
+    // Panel data path. Repeats are filtered inside odWatchdogBreadcrumb(), so a
+    // per-call stamp here costs one comparison.
+    odWatchdogBreadcrumb(OD_WDT_PHASE_STREAM);
     const uint32_t planeBytes = (((uint32_t)directWriteWidth + 7u) / 8u) * directWriteHeight;
     uint32_t off = 0;
     while (off < len && directWriteBytesWritten < 2u * planeBytes) {
@@ -1973,12 +2057,12 @@ static void streamGray4Bytes(const uint8_t* buf, uint32_t len) {
 }
 
 static void directWriteSinkBytes(uint8_t* data, uint32_t len) {
-#ifdef BBEP_T133A01
-    if (e1004_panel_used()) {
-        if (e1004GeometryOk) e1004_sink_bytes(data, len);
-    } else
-#endif
-    {
+    // Panel data path. Repeats are filtered inside odWatchdogBreadcrumb(), so a
+    // per-call stamp here costs one comparison.
+    odWatchdogBreadcrumb(OD_WDT_PHASE_STREAM);
+    if (splitPanelUsed()) {
+        splitPanelSinkBytes(data, len);
+    } else {
         bbepWriteData(&bbep, data, (int)len);
     }
     directWriteBytesWritten += len;
@@ -1999,6 +2083,13 @@ void cleanupDirectWriteState(bool refreshDisplay) {
     directWriteTotalBytes = 0;
     directWriteRefreshMode = 0;
     directWriteStartTime = 0;
+    // Release the dual-controller chip selects before anything else touches the
+    // panel. An aborted transfer (disconnect, timeout, decompress failure) reaches
+    // here with cs_mode still CMD_CS_NONE, and leaving it there means every
+    // subsequent bb_epaper write -- including the power-down below -- silently
+    // reaches no controller at all. Idempotent when no frame was open; the return
+    // value is the completeness verdict, which only the refresh path cares about.
+    if (splitPanelUsed()) (void)splitPanelCloseFrame();
     // Panel power acts only while a transfer/refresh is actually in flight
     // (PWR_ACTIVE). refreshDisplay==true is a terminal teardown (disconnect,
     // 15-min timeout, mid-stream error) -> power fully off. refreshDisplay==false
@@ -2008,9 +2099,6 @@ void cleanupDirectWriteState(bool refreshDisplay) {
         if (refreshDisplay) epdSessionForceOff();
         else                epdSessionRelease(true);
     }
-#ifdef BBEP_T133A01
-    if (e1004_panel_used()) e1004_end_plane();
-#endif
     if (directWriteTouchSuspended) {
         touchResumeAfterEpdRefresh();
         directWriteTouchSuspended = false;
@@ -2066,14 +2154,11 @@ static void directWriteActivatePanel(void) {
         fastepd_direct_write_reset();
     } else
 #endif
-#ifdef BBEP_T133A01
-    if (e1004_panel_used()) {
-        if (!e1004_begin_plane()) {
-            od_log_error("ERROR: E1004 dual-CS plane open failed");
+    if (splitPanelUsed()) {
+        if (!splitPanelBeginFrame()) {
+            od_log_error("ERROR: split panel frame open failed");
         }
-    } else
-#endif
-    {
+    } else {
         bbepSetAddrWindow(&bbep, 0, 0, globalConfig.displays[0].pixel_width, globalConfig.displays[0].pixel_height);
         bbepStartWrite(&bbep, directWriteBitplanes ? PLANE_0 : getplane());
     }
@@ -2180,10 +2265,14 @@ void handlePartialWriteStart(uint8_t* data, uint16_t len) {
 
     uint16_t dispW = globalConfig.displays[0].pixel_width;
     uint16_t dispH = globalConfig.displays[0].pixel_height;
-    if (getBitsPerPixel() != 1 || e1004_panel_used()) {
+    if (getBitsPerPixel() != 1) {
         // bb_epaper partial refresh support is effectively non-existent for
         // 2bpp+ panels, and physical panels may not support that mode either.
         // This protocol uses two 1bpp controller planes as old/new image memory.
+        //
+        // Dual-controller panels need no clause of their own: they are
+        // bwgbry_split, which getBitsPerPixel() reports as 4, so they are already
+        // excluded here on bpp alone.
         send_direct_write_nack(0x76, OD_ERR_PARTIAL_UNSUPPORTED, false);
         return;
     }
@@ -2373,7 +2462,10 @@ static void directWriteFinishAndRefresh(uint8_t* data, uint16_t len, uint8_t end
     imageWriteLogFinish(directWriteBytesWritten, directWriteTotalBytes);
     int refreshMode = REFRESH_FULL;
     if (data != nullptr && len >= 1 && data[0] == 1) refreshMode = REFRESH_FAST;
-    if (e1004_panel_used()) refreshMode = REFRESH_FULL;  // fast re-init would wipe RAM
+    // No dual-controller override here: the Spectra6 panel table entries carry a
+    // NULL pInitFast, and bbepRefresh() falls back to pInitFull when that is unset,
+    // so FAST and FULL emit an identical sequence for them. The forced FULL this
+    // replaces was guarding against fork behaviour that no longer exists.
     const char* modeName = (refreshMode == REFRESH_FAST) ? "FAST" : "FULL";
     if (data != nullptr && len > 0) {
         od_log_info("EPD refresh: %s (mode=%d, end payload 0x%02X)", modeName, refreshMode, data[0]);
@@ -2405,15 +2497,20 @@ static void directWriteFinishAndRefresh(uint8_t* data, uint16_t len, uint8_t end
     } else
 #endif
     {
-#ifdef BBEP_T133A01
-        if (e1004_panel_used()) e1004_end_plane();
-#endif
-        bbepRefresh(&bbep, refreshMode);
-        refreshSuccess = waitforrefresh(60);
+        // Dual-controller panels hold both chip selects open across the frame;
+        // release them before DRF. A false return means the frame was short or
+        // faulted, so skip the refresh rather than commit it to the glass.
+        if (splitPanelUsed() && !splitPanelCloseFrame()) refreshMode = -1;
+        if (refreshMode >= 0) {
+            odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
+            bbepRefresh(&bbep, refreshMode);
+            refreshSuccess = waitforrefresh(60);
+            splitPanelPowerOff();
+        }
         // No bbepSleep here: cleanupDirectWriteState(false) releases the session,
         // keeping the controller awake + rail up when keep-alive holds it warm.
     }
-    epdRefreshInProgress = false;
+    endRefresh();
     cleanupDirectWriteState(false);
     // Request rather than re-arm inline: main.cpp owns the deferral policy and
     // runs it later in this same loop() pass (the refresh above is reached from
@@ -2472,18 +2569,40 @@ void resetPipeWriteState(void) {
 
 bool pipeWriteActive(void) { return pipeState.active; }
 
-// True while ANY of the three transfer types is streaming. The three flags live in
-// three different places (directWriteActive is a global; pipeState/partialCtx are
-// file-static here), so every caller that just means "a transfer is in flight" used
-// to spell the disjunction out itself -- and drifted: the WiFi roam gate checked
-// direct+pipe but not partial, so a BLE-origin partial write with no LAN client
-// attached could be interrupted by a full-channel scan. Add a fourth transfer type
-// here, not in each caller.
+// Two predicates, because the callers ask two different questions of the same three
+// flags. The flags live in three different places (directWriteActive is a global;
+// pipeState/partialCtx are file-static here), so every caller that just meant "a
+// transfer is in flight" used to spell the disjunction out itself -- and drifted:
+// the WiFi roam gate checked direct+pipe but not partial, so a BLE-origin partial
+// write with no LAN client attached could be interrupted by a full-channel scan.
+// Add a fourth transfer type to BOTH of these, not to each caller.
 //
 // Callers wanting ONE specific transfer keep testing that flag directly (the
 // direct-write watchdog and its teardown, the 0x0072 session-ownership check).
+//
+// transferActive() -- "is viable work in flight?" Excludes a fatally NACKed pipe,
+// whose panel sendPipeNack() has already released: touch I2C polling and a
+// full-channel WiFi scan are safe again the moment that happens, and suspending
+// them until the client next says something is protecting nothing.
+//
+// imageWriteFramesMayStillArrive() -- "would logging this frame spam?" Keeps the
+// errored pipe, because frames keep arriving after a fatal NACK: a compliant client
+// may already have a full window in flight, one that ignores the NACK streams until
+// END. At ~90 frames/s and two lines each (bleRxQueuePush() arrival plus the
+// dispatch banner) un-suppressing those would evict the NACK itself from the log
+// ring -- losing exactly the line worth keeping.
+//
+// The split also keeps the new pipeState.error read off the logging path, which
+// imageWriteLogQuietFrame() reaches from bleRxQueuePush() on the stack callback
+// task. That predicate is read cross-task; it keeps precisely the field reads it
+// has always made.
 bool transferActive(void) {
-    return directWriteActive || pipeState.active || partialCtx.active;
+    return directWriteActive || partialCtx.active ||
+           (pipeState.active && !pipeState.error);
+}
+
+static bool imageWriteFramesMayStillArrive(void) {
+    return directWriteActive || partialCtx.active || pipeState.active;
 }
 
 // A chunk c is "received" for ACK purposes if it was accepted in-order (lies just
@@ -2547,6 +2666,24 @@ static void sendPipeAck(void) {
 static void sendPipeNack(uint8_t err) {
     uint8_t r[8] = {RESP_NACK, 0x81, err, 0, 0, 0, 0, 0};
     pipeBuildAckPayload(r + 3);
+    // The only record that this session died and why. Everything below is
+    // observable from the client or a sniffer but nothing was observable from the
+    // device, so a failed upload could not be told apart from a stall or a link
+    // drop without one. Logged BEFORE the send so the line survives whatever the
+    // response path does, and at ERROR because this is always terminal.
+    //
+    // Cannot flood: pipeState.error is set immediately below and makes every
+    // later 0x0081 frame discard, so at most one of these per session.
+    //
+    // err 0x04 (out of window on both sides) deserves particular suspicion. A
+    // conforming client cannot produce it -- it only transmits seq within W of
+    // its own base, and the device's expected_seq is provably within W of that
+    // base too -- so seeing 0x04 means either a non-conforming peer or that the
+    // client's window rule has drifted from what this firmware assumes.
+    od_log_error("ERROR: PIPE NACK err=0x%02X (expected=%u highest_seen=%u queued=%u W=%u%s) - session fatal",
+                 (unsigned)err, (unsigned)pipeState.expected_seq, (unsigned)r[3],
+                 (unsigned)pipeState.queued_count, (unsigned)pipeState.window,
+                 pipeState.partial ? " partial" : "");
     sendResponse(r, sizeof(r));
     pipeState.error = true;
     // Partial transfers own partialCtx, not the full-frame direct-write session:
@@ -2668,8 +2805,10 @@ void handlePipeWriteStart(uint8_t* data, uint16_t len) {
         uint16_t dispW = globalConfig.displays[0].pixel_width;
         uint16_t dispH = globalConfig.displays[0].pixel_height;
         // 5: partial uses two 1bpp planes (old+new). FastEPD IT8951 accepts that stream
-        // and applies a row-band update; 2bpp+/E1004 remain unsupported.
-        if (getBitsPerPixel() != 1 || e1004_panel_used()) {
+        // and applies a row-band update; 2bpp+ remains unsupported. Dual-controller
+        // panels are bwgbry_split (4 bpp), so this excludes them without a clause of
+        // their own.
+        if (getBitsPerPixel() != 1) {
             displayed_etag = 0; sendPipeStartNack(OD_ERR_PIPE_START_PARTIAL_UNSUPPORTED); return;
         }
         // 6: etag gate — nonzero and must match what is currently on the panel.
@@ -3096,6 +3235,8 @@ static void partial_set_addr_window(BBEPDISP *pBBEP, int x, int y, int cx, int c
 }
 
 static bool partial_consume_bytes(uint8_t* data, uint32_t len) {
+    // Per-frame, but repeats are filtered inside odWatchdogBreadcrumb().
+    odWatchdogBreadcrumb(OD_WDT_PHASE_STREAM);
     if (partialCtx.compressed) {
         if (len > UINT32_MAX - partialCtx.bytes_received) return false;
     } else {
@@ -3223,6 +3364,7 @@ static bool partial_trigger_refresh(int refreshMode) {
         bbepWriteCmd(&bbep, SSD1608_MASTER_ACTIVATE);
         return waitforrefresh(60);
     }
+    odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
     bbepRefresh(&bbep, refreshMode);
     return waitforrefresh(60);
 }
@@ -3251,7 +3393,10 @@ static void partial_prepare_panel_ram(void) {
                      partialCtx.width  == globalConfig.displays[0].pixel_width &&
                      partialCtx.height == globalConfig.displays[0].pixel_height;
     if (!fullFrame) {
+        odWatchdogBreadcrumb(OD_WDT_PHASE_FILL);
+        odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
         bbepFill(&bbep, BBEP_WHITE, PLANE_1);
+        odWatchdogFeed();   // reload before entering bb_epaper (may block ~240 s)
         bbepFill(&bbep, BBEP_WHITE, PLANE_0);
         od_log_debug("[+%ums] after fills (ran: sub-rect)", (unsigned)(millis() - t0));
     } else {
@@ -3274,7 +3419,7 @@ static bool partial_write_to_panel(int refreshMode) {
     {
         refreshSuccess = partial_trigger_refresh(refreshMode);
     }
-    epdRefreshInProgress = false;
+    endRefresh();
     // A successful partial refresh leaves both controller planes consistent.
     if (refreshSuccess) epdPlanesPrepared = true;
     // Release keeps the panel warm (rail/SPI up, controller awake) on success;

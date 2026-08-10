@@ -23,12 +23,6 @@ void epdSessionTick(void);       // millis()-poll from loop()/idleDelay(): expir
 bool epdSessionIsWarm(void);     // true when the panel is powered-idle (PWR_WARM)
 
 bool fastepd_driver_used(void);
-bool e1004_panel_used(void);
-uint8_t e1004_cs2_pin(void);
-bool e1004_begin_plane(void);
-bool e1004_advance_to_cs2(void);
-void e1004_end_plane(void);
-void e1004_write_stream_bytes(const uint8_t* data, uint16_t len);
 int mapEpd(int id);
 bool waitforrefresh(int timeout);
 float readBatteryVoltage();
@@ -62,6 +56,12 @@ void handlePipeWriteStart(uint8_t* data, uint16_t len);
 void handlePipeWriteData(uint8_t* data, uint16_t len);
 void handlePipeWriteEnd(uint8_t* data, uint16_t len);
 void resetPipeWriteState(void);
+
+// Reserve the PIPE reorder queue (33 x 252 B on S3) in PSRAM. No-op unless the
+// target has both a WiFi surface and PSRAM; idempotent; never freed. Call from
+// setup() before BLE accepts commands. A failure here is defective hardware and is
+// logged, not handled -- see odDisplayReserveBuffers() in display_service.cpp.
+void odDisplayReserveBuffers(void);
 // True while a PIPE_WRITE stream is active (mid-transfer log suppression, resets).
 bool pipeWriteActive(void);
 // True while ANY transfer (DIRECT / PIPE / PARTIAL) is streaming. Use this for
@@ -75,8 +75,20 @@ bool imageWriteLogQuietCmd(void);
 bool imageWriteLogQuietAck(void);
 bool imageWriteLogQuietFrame(const uint8_t* data, uint16_t len);
 extern volatile bool epdRefreshInProgress;
+/**
+ * Close the refresh bracket: clears epdRefreshInProgress AND re-stamps the owner's
+ * activity clock. Every refresh path must end through this rather than assigning
+ * the flag, or that path silently loses the R4 refresh exclusion and can drop an
+ * engaged client the moment loop() resumes.
+ */
+void endRefresh(void);
 void handlePartialWriteStart(uint8_t* data, uint16_t len);
-void checkPartialWriteTimeout(void);
+// Both transfer watchdogs, together. They live beside the state they terminate
+// rather than in loop(): pipeState is reachable from main.cpp via
+// resetPipeWriteState(), so this is cohesion rather than necessity -- but keeping
+// the two apart is exactly how the direct-write timeout came to tear down the
+// panel and leave its enclosing PIPE session running.
+void checkTransferTimeouts(void);
 void cleanupPartialWriteOnDisconnect(void);
 // Origin (see commandOrigin()) of the transport that opened the in-flight transfer.
 // A disconnect must only tear down a session its own transport owns.
